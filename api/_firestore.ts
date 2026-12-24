@@ -5,7 +5,8 @@
 // notifications are the one job that cannot run in a browser — Gmail fires
 // them at 2am with nobody signed in — so this file exists, and it is kept as
 // small as the job: CREATE a `mails` row (never update, never delete, never
-// read anything but its own cursor). The service account behind it should
+// read anything but its own cursor and `ops/gmail`, the Gmail connection made
+// by /api/gmail-setup; no client rule matches `ops`, so no browser can read it). The service account behind it should
 // carry only "Cloud Datastore User", so the key is worth exactly that much.
 //
 // Uses Firestore's REST API with a token minted from the service-account key

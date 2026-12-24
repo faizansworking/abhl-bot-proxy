@@ -4,6 +4,8 @@
 // is not deployed as a route.
 // ---------------------------------------------------------------------------
 
+import { readDoc } from './_firestore';
+
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
@@ -35,15 +37,23 @@ export interface MailMeta {
 // being there — a cold isolate just fetches a new one.
 let cached: { token: string; expiresAt: number } | null = null;
 
+// The refresh token: the one the Control Center's "Reconnect Gmail" saved (ops/gmail), else the first one, in Vercel.
 export async function accessToken(): Promise<string> {
   if (cached && cached.expiresAt > Date.now() + 30_000) return cached.token;
+  const saved = await readDoc('ops', 'gmail').then((d) => String(d?.refreshToken ?? ''), (e) => { console.error('[gmail] saved connection not readable', e); return ''; });
+  let why: unknown;
+  for (const t of [saved, process.env.GMAIL_REFRESH_TOKEN ?? '']) if (t) try { return await exchange(t); } catch (e) { why ??= e; }
+  throw why ?? new Error('Gmail is not connected. Open Control Center, Mail, Reconnect Gmail.');
+}
+
+async function exchange(refreshToken: string): Promise<string> {
   const res = await fetch(TOKEN_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       client_id: process.env.GMAIL_CLIENT_ID ?? '',
       client_secret: process.env.GMAIL_CLIENT_SECRET ?? '',
-      refresh_token: process.env.GMAIL_REFRESH_TOKEN ?? '',
+      refresh_token: refreshToken,
       grant_type: 'refresh_token',
     }),
   });
@@ -54,7 +64,7 @@ export async function accessToken(): Promise<string> {
     // to run /api/gmail-setup again — say so, it is the only likely cause.
     throw new Error(
       `Gmail refused the refresh token (${data.error ?? res.status}). ` +
-        `Re-connect via /api/gmail-setup and update GMAIL_REFRESH_TOKEN in Vercel.`,
+        `Open Control Center, Mail, Reconnect Gmail.`,
     );
   }
   cached = { token: data.access_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 };

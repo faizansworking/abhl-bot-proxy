@@ -172,15 +172,16 @@ One-time setup, about ten minutes, all in the browser:
    (exact, https, no trailing slash). Copy the client id + secret.
 4. Vercel → Settings → Environment Variables: `GMAIL_CLIENT_ID`,
    `GMAIL_CLIENT_SECRET`. **Redeploy.**
-5. Open `https://<your-project>.vercel.app/api/gmail-setup`, sign in **as the
-   central mailbox** (cainfo.abhl@gmail.com), allow *read* and *send*. The page
-   shows the mailbox it connected and a refresh token.
-6. Paste it as `GMAIL_REFRESH_TOKEN`. **Redeploy.** `/api/health` should now
-   list all three as `set`, and the app's Mail tab starts filling on its next sync.
+5. In the app: **Control Center → Mail → Reconnect Gmail** (opens
+   `/api/gmail-setup`), sign in **as the central mailbox**, tick every
+   permission. The connection is saved in Firestore `ops/gmail` (server only,
+   needs `FIREBASE_SA_KEY`) and used at once: no Vercel step, no redeploy.
+   Another mailbox is refused (`GMAIL_ACCOUNT`, default the firm's).
 
-To disconnect: delete `GMAIL_REFRESH_TOKEN` in Vercel and remove the app at
+`GMAIL_REFRESH_TOKEN` in Vercel is only the fallback from the first setup.
+To disconnect: delete `ops/gmail` and `GMAIL_REFRESH_TOKEN`, and remove the app at
 [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
-If the app ever reports "Gmail refused the refresh token", repeat steps 5–6.
+If the app ever reports "Gmail refused the refresh token", repeat step 5.
 
 ## Gmail push (optional — mail lands within seconds, app open or not)
 

@@ -1,19 +1,19 @@
 // ---------------------------------------------------------------------------
-// One-time: connect the firm's central Gmail and get its refresh token
+// Connect (or reconnect) the firm's central Gmail
 // ---------------------------------------------------------------------------
-// Open /api/gmail-setup in a browser, sign in AS THE CENTRAL ACCOUNT
-// (cainfo.abhl@gmail.com), allow the two Gmail permissions, and the page
-// prints a refresh token to paste into Vercel as GMAIL_REFRESH_TOKEN. Then
-// redeploy. That is the whole setup; api/gmail.ts does the rest.
+// Opened by the app: Control Center > Mail > Reconnect Gmail. Sign in AS THE
+// CENTRAL ACCOUNT, allow every permission, done: the new connection is saved in
+// Firestore `ops/gmail` (server only) and api/_gmail.ts uses it at once. No
+// Vercel step, no redeploy.
 //
-// This page is safe to leave public: it only ever shows a token for whichever
-// Google account the VISITOR signs into, using our client id. Someone else
-// completing it gets a token for their own mailbox, which we never store.
-//
-// The token is shown once and never logged. Treat it like a password — it IS
-// full read + send access to the mailbox until revoked at
-// myaccount.google.com → Security → Third-party access.
+// This page is safe to leave public: a connection is saved ONLY when Google says
+// the visitor signed in as the firm's own mailbox. Anyone else is turned away and
+// nothing of theirs is kept or shown. The token is never shown or logged.
 // ---------------------------------------------------------------------------
+
+import { mergeDoc } from './_firestore';
+
+const ACCOUNT = (process.env.GMAIL_ACCOUNT || 'cainfo.abhl@gmail.com').toLowerCase();
 
 export const config = { runtime: 'edge' };
 
@@ -64,6 +64,7 @@ export default async function handler(req: Request): Promise<Response> {
       scope: SCOPES,
       // offline + consent are what make Google hand over a REFRESH token
       // (without `prompt=consent` a second run gets no refresh token at all).
+      login_hint: ACCOUNT,
       access_type: 'offline',
       prompt: 'consent',
     });
@@ -93,23 +94,20 @@ export default async function handler(req: Request): Promise<Response> {
     );
   }
 
-  // Which mailbox did they connect? Show it so a wrong-account mistake is
-  // visible before the token is pasted anywhere.
-  let email = '(unknown)';
+  // Only the firm's own mailbox, with everything ticked, may replace the connection.
+  const prof: any = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+    headers: { authorization: `Bearer ${data.access_token}` },
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const again = '<p><a href="/api/gmail-setup">Try again</a></p>';
+  const granted = String(data.scope ?? '').split(' ');
+  if (SCOPES.split(' ').some((s) => !granted.includes(s))) return page('Not connected', `<p>Some permissions were not ticked. Tick all of them.</p>${again}`, 400);
+  if (String(prof?.emailAddress ?? '').toLowerCase() !== ACCOUNT) return page('Not connected', `<p>That is not the firm's Gmail. Nothing was changed.</p>${again}`, 403);
   try {
-    const prof = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
-      headers: { authorization: `Bearer ${data.access_token}` },
-    });
-    email = (await prof.json()).emailAddress ?? email;
-  } catch { /* cosmetic only */ }
-
-  return page(
-    'Gmail connected',
-    `<p>Mailbox: <b>${email}</b></p>
-     <p>Paste this into Vercel → Settings → Environment Variables as <code>GMAIL_REFRESH_TOKEN</code>, then
-     <b>Deployments → Redeploy</b>. Check <a href="/api/health">/api/health</a> afterwards.</p>
-     <textarea readonly onclick="this.select()" style="width:100%;height:96px;font:13px monospace">${data.refresh_token}</textarea>
-     <p style="color:#666;font-size:13px">Shown once, not stored anywhere. If the mailbox above is wrong, do not paste it —
-     sign out of Google and open this page again.</p>`,
-  );
+    await mergeDoc('ops', 'gmail', { refreshToken: String(data.refresh_token), at: new Date().toISOString() });
+  } catch (e) {
+    console.error('[gmail-setup] could not save', e);
+    return page('Not connected', `<p>Google agreed, but saving it failed. Nothing was changed.</p>${again}`, 502);
+  }
+  console.log('[gmail-setup] reconnected');
+  return page('Gmail is connected', '<p>You can close this page. Mail syncs again within a minute.</p>');
 }

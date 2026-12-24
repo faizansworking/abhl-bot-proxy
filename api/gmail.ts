@@ -47,8 +47,8 @@ export default async function handler(req: Request): Promise<Response> {
   const stop = guardMethod(req, cors);
   if (stop) return stop;
 
-  if (!process.env.GMAIL_CLIENT_ID || !process.env.GMAIL_CLIENT_SECRET || !process.env.GMAIL_REFRESH_TOKEN) {
-    return fail('Gmail is not connected on the proxy: set GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN (see README → Gmail)', 500, cors);
+  if (!process.env.GMAIL_CLIENT_ID || !process.env.GMAIL_CLIENT_SECRET) {
+    return fail('Gmail is not connected on the proxy: set GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET (see README → Gmail)', 500, cors);
   }
 
   const caller = await verifyCaller(req, cors);
