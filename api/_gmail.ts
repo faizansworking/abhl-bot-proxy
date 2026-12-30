@@ -114,11 +114,11 @@ const cidOf = (p: any): string | undefined =>
 const attachmentsOf = (payload: any) =>
   parts(payload).filter((p) => p.filename).map((p) => ({ name: String(p.filename), size: Number(p.body?.size ?? 0) }));
 
-function toMeta(msg: any, keepTrash = false): MailMeta | null {
+function toMeta(msg: any, keepAway = false): MailMeta | null {
   const labels: string[] = msg.labelIds ?? [];
   // Drafts, spam and bin are not "mail that came". Chats never were.
-  // (A conversation opened from the app's Trash still shows its binned mail.)
-  if (labels.some((l) => l === 'DRAFT' || l === 'SPAM' || (l === 'TRASH' && !keepTrash) || l === 'CHAT')) return null;
+  // (A conversation opened from the app's Bin or Spam folder still shows its mail.)
+  if (labels.some((l) => l === 'DRAFT' || (l === 'SPAM' && !keepAway) || (l === 'TRASH' && !keepAway) || l === 'CHAT')) return null;
   const headers: { name: string; value: string }[] = msg.payload?.headers ?? [];
   const h = (name: string) =>
     headers.find((x) => x.name.toLowerCase() === name.toLowerCase())?.value ?? '';
@@ -146,7 +146,7 @@ function toMeta(msg: any, keepTrash = false): MailMeta | null {
 // handing back a newer cursor would lose it for good, because the next sync
 // starts after it. Failing keeps the old cursor, so the next run retries.
 // The queue is dropped on the first failure — no point spending more quota.
-export async function fetchMessages(ids: string[], token: string): Promise<MailMeta[]> {
+export async function fetchMessages(ids: string[], token: string, spam = false): Promise<MailMeta[]> {
   const out: MailMeta[] = [];
   const queue = [...ids];
   let failed: Error | null = null;
@@ -156,7 +156,7 @@ export async function fetchMessages(ids: string[], token: string): Promise<MailM
       try {
         const msg = await gmail(`/messages/${id}?format=full`, token);
         if (msg.__notFound) continue; // deleted between listing and fetching
-        const meta = toMeta(msg);
+        const meta = toMeta(msg, spam);
         if (meta) out.push(meta);
       } catch (err) {
         failed = failed ?? (err as Error);
@@ -172,15 +172,15 @@ export async function fetchMessages(ids: string[], token: string): Promise<MailM
 // TDS notice"). Gmail already indexes every mail, so nothing is stored by us.
 // `known` = ids the app already holds: listed (ids) but not fetched again. One shared Gmail
 // account = ONE user's per-minute quota for the whole firm, so a re-fetch is never free.
-export async function search(q: string, token: string, max = 30, known: string[] = []): Promise<{ messages: MailMeta[]; ids: string[] }> {
+export async function search(q: string, token: string, max = 30, known: string[] = [], spam = false): Promise<{ messages: MailMeta[]; ids: string[] }> {
   const text = q.trim().slice(0, 200);
   if (!text) return { messages: [], ids: [] };
   const n = Math.min(30, Math.max(1, Math.floor(max) || 30)); // 5 quota units per mail fetched
-  const params = new URLSearchParams({ maxResults: String(n), q: `${text} -in:spam -in:trash -in:draft` });
+  const params = new URLSearchParams({ maxResults: String(n), q: spam ? `${text} in:spam` : `${text} -in:spam -in:trash -in:draft`, ...(spam ? { includeSpamTrash: 'true' } : {}) });
   const list = await gmail(`/messages?${params}`, token);
   const ids: string[] = (list.messages ?? []).map((m: any) => String(m.id));
   const have = new Set(known);
-  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token), ids };
+  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token, spam), ids };
 }
 
 // Message ids added since Gmail's change cursor, plus the cursor to hold next.
@@ -268,8 +268,20 @@ export async function draftSend(id: string, token: string) {
   return { id: String(res.id), threadId: String(res.threadId) };
 }
 
+// Pictures written into the mail arrive as data: links, which Gmail and Outlook refuse to show. Each one
+// becomes a part of the mail itself and the text points at it (cid:), the way Gmail sends its own.
+export function inlinePictures(html: string): { html: string; pics: { cid: string; mime: string; data: string }[] } {
+  const pics: { cid: string; mime: string; data: string }[] = [];
+  const out = html.replace(/\bsrc=(["'])data:(image\/(?:png|jpe?g|gif|webp));base64,([A-Za-z0-9+/=]+)\1/gi, (_m, q: string, mime: string, data: string) => {
+    let pic = pics.find((x) => x.data === data);
+    if (!pic) pics.push(pic = { cid: `pic${pics.length + 1}.${data.length}@abhl`, mime: mime.toLowerCase(), data });
+    return `src=${q}cid:${pic.cid}${q}`;
+  });
+  return { html: out, pics };
+}
+
 // The raw MIME message (+ thread) that messages.send and drafts.create both take.
-function message(body: any): { raw: string; threadId?: string } {
+export function message(body: any): { raw: string; threadId?: string } {
   const to = String(body.to ?? '').trim();
   const cc = String(body.cc ?? '').trim();
   const subject = String(body.subject ?? '').trim();
@@ -278,7 +290,7 @@ function message(body: any): { raw: string; threadId?: string } {
   if (!subject) throw new Error('`subject` is required');
   if (text.length > MAX_BODY_CHARS) throw new Error(`Body too long (limit ${MAX_BODY_CHARS} characters)`);
 
-  const html = body.html ? String(body.html) : '';
+  const { html, pics } = inlinePictures(body.html ? String(body.html) : '');
   // a reply/forward carries the quoted original, so the HTML cap is well above the text one
   if (html.length > 400_000) throw new Error('HTML too long');
   const files: { name: string; mime?: string; data: string }[] = Array.isArray(body.attachments) ? body.attachments : [];
@@ -286,10 +298,18 @@ function message(body: any): { raw: string; threadId?: string } {
 
   // The readable part: text only, or text + HTML (clients pick the richer one).
   const lines = (s: string) => s.replace(/(.{76})/g, '$1\r\n');
+  const htmlPart = ['Content-Type: text/html; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', html];
+  const shown = pics.length
+    ? ['Content-Type: multipart/related; boundary="abhl-rel"', '', '--abhl-rel', ...htmlPart,
+        ...pics.flatMap((x, i) => ['--abhl-rel', `Content-Type: ${x.mime}`, `Content-ID: <${x.cid}>`,
+          `Content-Disposition: inline; filename="picture${i + 1}.${x.mime.split('/')[1].replace('jpeg', 'jpg')}"`,
+          'Content-Transfer-Encoding: base64', '', lines(x.data)]),
+        '--abhl-rel--']
+    : htmlPart;
   const alt = html
     ? ['Content-Type: multipart/alternative; boundary="abhl-alt"', '',
         '--abhl-alt', 'Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', text,
-        '--abhl-alt', 'Content-Type: text/html; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', html,
+        '--abhl-alt', ...shown,
         '--abhl-alt--']
     : ['Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', text];
   // With files the whole thing is wrapped in multipart/mixed.
@@ -335,15 +355,17 @@ export async function thread(q: { threadId?: string; id?: string }, token: strin
   return { threadId, messages: messages.sort((a, b) => (a.at < b.at ? -1 : 1)) };
 }
 
-// --- archive / trash a conversation for everyone (needs gmail.modify) -----------
+// --- archive / trash / report a conversation for everyone (needs gmail.modify) -----------
 export async function modify(threadId: string, what: string, token: string) {
   const path = `/threads/${encodeURIComponent(threadId)}`;
   const req = what === 'trash' ? [`${path}/trash`, {}]
     : what === 'untrash' ? [`${path}/untrash`, {}]
       : what === 'archive' ? [`${path}/modify`, { removeLabelIds: ['INBOX'] }]
         : what === 'unarchive' ? [`${path}/modify`, { addLabelIds: ['INBOX'] }]
-          : null;
-  if (!req) throw new Error('`what` must be archive, unarchive, trash or untrash');
+          : what === 'spam' ? [`${path}/modify`, { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] }]
+            : what === 'unspam' ? [`${path}/modify`, { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM'] }]
+              : null;
+  if (!req) throw new Error('`what` must be archive, unarchive, trash, untrash, spam or unspam');
   const res = await fetch(`${GMAIL}${req[0]}`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },

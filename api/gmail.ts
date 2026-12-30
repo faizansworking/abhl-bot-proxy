@@ -71,7 +71,7 @@ export default async function handler(req: Request): Promise<Response> {
     } else if (body?.action === 'read') {
       result = await read(String(body.id ?? ''), token);
     } else if (body?.action === 'search') {
-      result = await search(String(body.q ?? ''), token, Number(body.max ?? 30), (Array.isArray(body.known) ? body.known.slice(0, 500).map(String) : []));
+      result = await search(String(body.q ?? ''), token, Number(body.max ?? 30), (Array.isArray(body.known) ? body.known.slice(0, 500).map(String) : []), body.spam === true);
     } else if (body?.action === 'attachment') {
       result = await attachment(String(body.id ?? ''), String(body.attachmentId ?? ''), token);
     } else if (body?.action === 'drafts') {
