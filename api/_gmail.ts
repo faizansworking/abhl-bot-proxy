@@ -36,6 +36,7 @@ export interface MailMeta {
 // module scope saves a token round-trip on most calls. Nothing depends on it
 // being there — a cold isolate just fetches a new one.
 let cached: { token: string; expiresAt: number } | null = null;
+export const passUntil = () => cached?.expiresAt ?? 0;
 
 // The refresh token: the one the Control Center's "Reconnect Gmail" saved (ops/gmail), else the first one, in Vercel.
 export async function accessToken(): Promise<string> {

@@ -17,6 +17,7 @@ export default async function handler(): Promise<Response> {
       GMAIL_CLIENT_ID: process.env.GMAIL_CLIENT_ID ? 'set' : 'MISSING',
       GMAIL_CLIENT_SECRET: process.env.GMAIL_CLIENT_SECRET ? 'set' : 'MISSING',
       GMAIL_REFRESH_TOKEN: process.env.GMAIL_REFRESH_TOKEN ? 'set' : 'MISSING',
+      MAIL_KEY: process.env.MAIL_KEY ? 'set' : 'not set (office mail store off)',
       GMAIL_PUSH_TOPIC: process.env.GMAIL_PUSH_TOPIC ?? 'not set (push off, app polls)',
       GMAIL_PUSH_SECRET: process.env.GMAIL_PUSH_SECRET ? 'set' : 'not set (push off)',
       FIREBASE_SA_KEY: process.env.FIREBASE_SA_KEY ? 'set' : 'not set (push off)',
