@@ -72,17 +72,40 @@ async function exchange(refreshToken: string): Promise<string> {
   return cached.token;
 }
 
+// Gmail counts the whole firm as ONE user: 6 000 units a minute (since 1 May 2026). A whole mail = 60, its headers = 20,
+// a conversation = 120, a list = 5, history = 2, a send = 100. "Too many" is refused before anything happens, so
+// waiting and asking again is safe, for a send too.
+export const WAITS = [1500, 4000, 8000];
 export async function gmail(path: string, token: string, init: RequestInit = {}): Promise<any> {
-  const res = await fetch(`${GMAIL}${path}`, {
-    ...init,
-    headers: { ...(init.headers ?? {}), authorization: `Bearer ${token}` },
-  });
-  if (res.status === 404) return { __notFound: true };
-  const data: any = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(`Gmail ${path.split('?')[0]} failed: ${data?.error?.message ?? res.status}`);
+  for (let n = 0; ; n++) {
+    const res = await fetch(`${GMAIL}${path}`, {
+      ...init,
+      headers: { ...(init.headers ?? {}), authorization: `Bearer ${token}` },
+    });
+    if (res.status === 404) return { __notFound: true };
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const why = String(data?.error?.message ?? res.status);
+    const busy = res.status === 429 || (res.status === 403 && /quota|rate limit/i.test(why));
+    if (busy && n < WAITS.length) { await new Promise((ok) => setTimeout(ok, WAITS[n] * (0.8 + Math.random() * 0.4))); continue; }
+    if (busy) console.warn(`[gmail] over the minute's limit: ${path.split('?')[0]}`);
+    throw new Error(busy ? 'Gmail is busy. Try again in a minute.' : `Gmail ${path.split('?')[0]} failed: ${why}`);
   }
-  return data;
+}
+
+// One whole mail, kept in this server's memory for 10 minutes and shared by everyone: ten people opening the same
+// mail, or a search finding it again, is one fetch. A mail never changes; its labels and file ids do, hence only 10.
+const held = new Map<string, { at: number; msg: Promise<any> }>();
+const HOLD_MS = 10 * 60_000, HOLD_MAX = 300;
+function hold(id: string, msg: Promise<any>): Promise<any> {
+  held.delete(id); held.set(id, { at: Date.now(), msg });
+  if (held.size > HOLD_MAX) held.delete(held.keys().next().value as string);
+  msg.then((m) => { if (m.__notFound) held.delete(id); }, () => held.delete(id));
+  return msg;
+}
+export function whole(id: string, token: string): Promise<any> {
+  const hit = held.get(id);
+  return hit && Date.now() - hit.at < HOLD_MS ? hit.msg : hold(id, gmail(`/messages/${encodeURIComponent(id)}?format=full`, token));
 }
 
 // --- reading -----------------------------------------------------------------
@@ -147,7 +170,7 @@ function toMeta(msg: any, keepAway = false): MailMeta | null {
 // handing back a newer cursor would lose it for good, because the next sync
 // starts after it. Failing keeps the old cursor, so the next run retries.
 // The queue is dropped on the first failure — no point spending more quota.
-export async function fetchMessages(ids: string[], token: string, spam = false): Promise<MailMeta[]> {
+export async function fetchMessages(ids: string[], token: string, spam = false, get = (id: string) => whole(id, token)): Promise<MailMeta[]> {
   const out: MailMeta[] = [];
   const queue = [...ids];
   let failed: Error | null = null;
@@ -155,7 +178,7 @@ export async function fetchMessages(ids: string[], token: string, spam = false):
     while (queue.length && !failed) {
       const id = queue.shift()!;
       try {
-        const msg = await gmail(`/messages/${id}?format=full`, token);
+        const msg = await get(id);
         if (msg.__notFound) continue; // deleted between listing and fetching
         const meta = toMeta(msg, spam);
         if (meta) out.push(meta);
@@ -176,12 +199,15 @@ export async function fetchMessages(ids: string[], token: string, spam = false):
 export async function search(q: string, token: string, max = 30, known: string[] = [], spam = false): Promise<{ messages: MailMeta[]; ids: string[] }> {
   const text = q.trim().slice(0, 200);
   if (!text) return { messages: [], ids: [] };
-  const n = Math.min(30, Math.max(1, Math.floor(max) || 30)); // 5 quota units per mail fetched
+  const n = Math.min(30, Math.max(1, Math.floor(max) || 30)); // 60 units per mail fetched
   const params = new URLSearchParams({ maxResults: String(n), q: spam ? `${text} in:spam` : `${text} -in:spam -in:trash -in:draft`, ...(spam ? { includeSpamTrash: 'true' } : {}) });
   const list = await gmail(`/messages?${params}`, token);
   const ids: string[] = (list.messages ?? []).map((m: any) => String(m.id));
   const have = new Set(known);
-  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token, spam), ids };
+  // The To box looking for a person needs names only: headers (20 units), not whole mails (60).
+  const people = /^from:"([^"]*)" OR to:"\1" OR cc:"\1"$/.test(text);
+  const names = (id: string) => gmail(`/messages/${id}?format=metadata`, token);
+  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token, spam, people ? names : undefined), ids };
 }
 
 // Message ids added since Gmail's change cursor, plus the cursor to hold next.
@@ -223,7 +249,8 @@ export async function sync(historyId: string, days: number, token: string, known
     gmail('/profile', token),
   ]);
   const ids: string[] = (list.messages ?? []).map((m: any) => String(m.id));
-  const messages = await fetchMessages(ids, token);
+  const have = new Set(known); // a lost cursor must not re-fetch what the app holds: 100 mails = the whole minute's 6 000
+  const messages = await fetchMessages(ids.filter((id) => !have.has(id)), token);
   return { historyId: String(profile.historyId ?? ''), messages, full: true };
 }
 
@@ -351,6 +378,7 @@ export async function thread(q: { threadId?: string; id?: string }, token: strin
   }
   if (!threadId) throw new Error('`threadId` or `id` is required');
   const t = await gmail(`/threads/${encodeURIComponent(threadId)}?format=full`, token);
+  for (const m of t.messages ?? []) hold(String(m.id), Promise.resolve(m)); // it brought every mail whole: opening them is free
   if (t.__notFound) throw new Error('That conversation is no longer in Gmail');
   const messages = (t.messages ?? []).map((m: any) => toMeta(m, true)).filter(Boolean) as MailMeta[];
   return { threadId, messages: messages.sort((a, b) => (a.at < b.at ? -1 : 1)) };
@@ -402,7 +430,7 @@ const dec = (d: string) => {
 const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export async function read(id: string, token: string): Promise<{ html: string; attachments: { name: string; mime: string; size: number; attachmentId: string }[] }> {
-  const msg = await gmail(`/messages/${encodeURIComponent(id)}?format=full`, token);
+  const msg = await whole(id, token);
   if (msg.__notFound) throw new Error('That mail is no longer in Gmail');
   const all = parts(msg.payload);
   const findPart = (mime: string) => all.find((p) => p.mimeType === mime && p.body?.data);
@@ -448,9 +476,8 @@ export async function drafts(token: string, max = 50, known: string[] = []): Pro
   const out: (GmailDraft | { id: string; messageId: string; keep: true })[] = [];
   for (const d of list.drafts ?? []) {
     if (d.message?.id && have.has(String(d.message.id))) { out.push({ id: String(d.id), messageId: String(d.message.id), keep: true }); continue; }
-    const full = await gmail(`/drafts/${encodeURIComponent(d.id)}?format=full`, token);
-    if (full.__notFound) continue;
-    const m = full.message ?? {};
+    const m = await whole(String(d.message?.id ?? ''), token); // the draft's mail: an edit gives it a new id
+    if (m.__notFound) continue;
     const h = (n: string) => String((m.payload?.headers ?? []).find((x: any) => x.name.toLowerCase() === n)?.value ?? '');
     out.push({
       id: String(d.id), messageId: String(m.id), threadId: String(m.threadId ?? ''),
@@ -493,8 +520,16 @@ async function peoplePages(path: string, key: string, token: string): Promise<Pe
   }
   return out;
 }
-// ponytail: scans the 100 newest mails (5 units each); Google Contacts covers the rest.
-export async function contacts(token: string, scan = 100): Promise<Person[]> {
+// Asked by every device once a day: one answer serves the firm for 6 hours.
+let book: { at: number; people: Promise<Person[]> } | null = null;
+export function contacts(token: string): Promise<Person[]> {
+  if (book && Date.now() - book.at < 6 * 3600_000) return book.people;
+  const mine = book = { at: Date.now(), people: readContacts(token) };
+  mine.people.then((l) => { if (!l.length && book === mine) book = null; }, () => { if (book === mine) book = null; });
+  return mine.people;
+}
+// ponytail: the 100 newest mails are scanned (2 000 units) only when Google Contacts gave nothing; the app adds its own mails' people.
+async function readContacts(token: string, scan = 100): Promise<Person[]> {
   const fromMail = async () => {
     const list = await gmail(`/messages?maxResults=${scan}&q=${encodeURIComponent('-in:spam -in:trash -in:chats')}`, token);
     const ids: string[] = (list.messages ?? []).map((m: any) => String(m.id));
@@ -516,8 +551,8 @@ export async function contacts(token: string, scan = 100): Promise<Person[]> {
   const lists = await Promise.all([
     peoplePages('/people/me/connections?personFields=names,emailAddresses,photos', 'connections', token),
     peoplePages('/otherContacts?readMask=names,emailAddresses,photos', 'otherContacts', token),
-    fromMail().catch(() => [] as Person[]),
   ]);
+  if (!lists.some((l) => l.length)) lists.push(await fromMail().catch(() => [] as Person[]));
   // One row per address; a saved contact's name wins over a mail header's.
   const by = new Map<string, Person>();
   for (const p of lists.flat()) {
