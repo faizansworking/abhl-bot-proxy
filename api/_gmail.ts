@@ -196,18 +196,21 @@ export async function fetchMessages(ids: string[], token: string, spam = false, 
 // TDS notice"). Gmail already indexes every mail, so nothing is stored by us.
 // `known` = ids the app already holds: listed (ids) but not fetched again. One shared Gmail
 // account = ONE user's per-minute quota for the whole firm, so a re-fetch is never free.
-export async function search(q: string, token: string, max = 30, known: string[] = [], spam = false): Promise<{ messages: MailMeta[]; ids: string[] }> {
-  const text = q.trim().slice(0, 200);
-  if (!text) return { messages: [], ids: [] };
+// `pageToken` = the last answer's `nextPageToken`: the next page. '' there = no more.
+// The office store (Timesheet backend/mail.mjs `search`) must ask Gmail in the same words: a page may come from either.
+export async function search(q: string, token: string, max = 30, known: string[] = [], spam = false, pageToken = ''): Promise<{ messages: MailMeta[]; ids: string[]; nextPageToken: string }> {
+  const text = q.trim().slice(0, 500);
+  if (!text) return { messages: [], ids: [], nextPageToken: '' };
+  const away = spam || /(?<!-)\bin:(spam|trash|anywhere)\b/i.test(text); // asked for by name: then they are not left out
   const n = Math.min(30, Math.max(1, Math.floor(max) || 30)); // 60 units per mail fetched
-  const params = new URLSearchParams({ maxResults: String(n), q: spam ? `${text} in:spam` : `${text} -in:spam -in:trash -in:draft`, ...(spam ? { includeSpamTrash: 'true' } : {}) });
+  const params = new URLSearchParams({ maxResults: String(n), q: spam ? `${text} in:spam` : away ? `${text} -in:draft` : `${text} -in:spam -in:trash -in:draft`, ...(away ? { includeSpamTrash: 'true' } : {}), ...(pageToken ? { pageToken } : {}) });
   const list = await gmail(`/messages?${params}`, token);
   const ids: string[] = (list.messages ?? []).map((m: any) => String(m.id));
   const have = new Set(known);
   // The To box looking for a person needs names only: headers (20 units), not whole mails (60).
   const people = /^from:"([^"]*)" OR to:"\1" OR cc:"\1"$/.test(text);
   const names = (id: string) => gmail(`/messages/${id}?format=metadata`, token);
-  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token, spam, people ? names : undefined), ids };
+  return { messages: await fetchMessages(ids.filter((id) => !have.has(id)), token, away, people ? names : undefined), ids, nextPageToken: String(list.nextPageToken ?? '') };
 }
 
 // Message ids added since Gmail's change cursor, plus the cursor to hold next.
